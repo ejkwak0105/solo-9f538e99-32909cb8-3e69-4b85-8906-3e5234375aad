@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import ipaddress
 from collections.abc import Iterator
-from typing import Any
 
 MAX_PREFIX_LEN = 32
 
@@ -36,31 +35,31 @@ def lpm_prefixes(ip: str) -> Iterator[tuple[str, int]]:
         yield str(net.network_address), length
 
 
-def is_covered(candidate_network: str, candidate_len: int, roa: Any) -> bool:
-    """授权前缀是否覆盖候选前缀（含主机位包含关系与长度下界）。"""
-    if candidate_len < roa["prefix_len"]:
-        return False
-    roa_net = ipaddress.IPv4Network((roa["prefix"], roa["prefix_len"]))
-    cand_net = ipaddress.IPv4Network((candidate_network, candidate_len), strict=False)
-    return cand_net.subnet_of(roa_net)
+def candidate_status(
+    candidate_network: str,
+    candidate_len: int,
+    covered: bool,
+    asn_summary_items: list[dict] | None,
+) -> tuple[bool, str]:
+    """基于覆盖索引与候选 ASN 汇总的 RPKI 判定（查路不读单条授权）。
 
-
-def candidate_is_eligible(candidate: Any, roas: list[Any]) -> tuple[bool, str]:
-    """RPKI 判定。
-
-    - 无任何覆盖授权：照常参与（状态 no_roa）；
-    - 存在覆盖授权：必须有一条 ASN 相同且候选前缀长度不超过该授权 max_len（valid）；
+    - covered=False：不存在任何覆盖授权 → 照常参与（no_roa）；
+    - covered=True 且本候选 ASN 的汇总中存在一项区间完整包住候选前缀，
+      且该项的某条引用满足 授权前缀长度 <= 候选长度 <= 该引用 max_len → valid；
     - 其余情况 invalid，不参与选路。
-    ASN 0（AS0）按普通来源 ASN 处理，仅 ASN=0 的候选能与之匹配。
+    每条引用保留各自 max_len，因此撤销较宽授权后不会被剩余窄授权过度放行。
+    ASN 0（AS0）按普通来源 ASN 处理，仅 ASN=0 的候选能读到 AS0 的汇总。
     """
-    covering = [
-        roa
-        for roa in roas
-        if is_covered(candidate["prefix"], candidate["prefix_len"], roa)
-    ]
-    if not covering:
+    if not covered:
         return True, "no_roa"
-    for roa in covering:
-        if roa["asn"] == candidate["asn"] and candidate["prefix_len"] <= roa["max_len"]:
-            return True, "valid"
+    cand_net = ipaddress.IPv4Network((candidate_network, candidate_len), strict=False)
+    cand_start = int(cand_net.network_address)
+    cand_end = int(cand_net.broadcast_address)
+    if asn_summary_items:
+        for item in asn_summary_items:
+            if item["start"] <= cand_start and cand_end <= item["end"]:
+                if item["min_len"] <= candidate_len and any(
+                    candidate_len <= ref_max for _ref_id, ref_max in item["refs"]
+                ):
+                    return True, "valid"
     return False, "invalid"

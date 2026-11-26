@@ -1,7 +1,7 @@
 """业务服务层：事务边界、批量原子性、选路与计数汇总。"""
 from __future__ import annotations
 
-import sqlite3
+import ipaddress
 
 from . import rpki, store
 from .counter import MAX_LOOKUP_PROBES, Counter
@@ -10,6 +10,15 @@ from .rpki import ValidationError
 from .schemas import CandidateIn, RoaIn
 
 MAX_CANDIDATES_PER_PREFIX = 4
+
+
+def _ancestor_keys(network: str, length: int) -> list[tuple[str, int]]:
+    """候选前缀的全部祖先 (网络地址, 长度) 键（含自身），纯内存计算无 IO。"""
+    addr = ipaddress.IPv4Address(network)
+    return [
+        (str(ipaddress.IPv4Network((addr, ln), strict=False).network_address), ln)
+        for ln in range(length, -1, -1)
+    ]
 
 
 def add_candidate(item: CandidateIn) -> dict:
@@ -77,6 +86,8 @@ def add_roas_batch(items: list[RoaIn]) -> dict:
 
     with store.transaction() as conn:
         for roa_id, network, prefix_len, asn, max_len in normalized:
+            # 明细 + 覆盖索引 + ASN 汇总在同一事务内点查/点写维护，
+            # 不扫描候选或授权明细；汇总满 16 项抛冲突即整批回滚。
             store.insert_roa(conn, counter, roa_id, network, prefix_len, asn, max_len)
     return {
         "status": "committed",
@@ -109,63 +120,75 @@ def revoke_roas(ids: list[int]) -> dict:
 
 
 def lookup(destination: str) -> dict:
-    """查路：同一快照内完成最长前缀选择与 RPKI 校验。"""
+    """查路：同一快照内完成最长前缀选择与 RPKI 校验。
+
+    读数构成（全部未命中也计、批量探查逐键计）：
+    - 候选：每个长度 1 次主键探测，最多 33 次；
+    - 覆盖授权：仅在首次命中候选时，对目的 IP 的 33 个祖先键做 1 次批量
+      IN 探查（逐键计 33 次），同网段 ROA 数量不影响工作量；
+    - ASN 匹配：每个不同候选 ASN 只读 1 次该 ASN 的汇总行，查路不读单条授权。
+    """
     ip = rpki.parse_v4_address(destination)
     counter = Counter()
     evaluated: list[dict] = []
     result: dict | None = None
 
     with store.snapshot() as conn:
+        all_ancestors = list(rpki.lpm_prefixes(ip))
+        covered_keys: set[tuple[str, int]] | None = None
+        # 同一查路内同一 ASN 的汇总只点查一次
+        summary_cache: dict[int, list[dict] | None] = {}
+
         # 1) 自 /32 向 /0 做最长前缀匹配，每个长度 1 次主键探测，共最多 33 次
-        for network, length in rpki.lpm_prefixes(ip):
+        for network, length in all_ancestors:
             rows = store.candidates_for_prefix(conn, counter, network, length)
             if not rows:
                 continue
 
-            # 2) 只对实际命中的候选前缀取一次覆盖授权（L+1 次索引键探测口径）
-            roa_rows = store.covering_roas(conn, counter, network, length)
-            roas = [dict(r) for r in roa_rows]
+            # 2) 首次命中候选时批量探查全部祖先键的覆盖情况（33 次，未命中也计）
+            if covered_keys is None:
+                covered_keys = store.covering_prefix_keys(conn, counter, all_ancestors)
 
-            eligible: list[sqlite3.Row] = []
+            # 覆盖授权的前缀必然是候选前缀的祖先（含自身）：在已取回的覆盖
+            # 键集合里沿祖先链判定，不额外产生索引读
+            covered = any(
+                key in covered_keys
+                for key in _ancestor_keys(network, length)
+            )
+
             for row in rows:
-                candidate = {
-                    "prefix": network,
-                    "prefix_len": length,
-                    "asn": row["asn"],
-                }
-                ok, status = rpki.candidate_is_eligible(candidate, roas)
+                asn = row["asn"]
+                if asn not in summary_cache:
+                    # 只点查候选自身 ASN 的汇总；无汇总行返回 None（未命中也计 1 次读）
+                    summary_cache[asn] = store.asn_summary(conn, counter, asn)
+                ok, status = rpki.candidate_status(
+                    network, length, covered, summary_cache[asn]
+                )
                 evaluated.append(
                     {
                         "prefix": network,
                         "prefix_len": length,
                         "seq": row["seq"],
-                        "asn": row["asn"],
+                        "asn": asn,
                         "preference": row["preference"],
                         "roa_status": status,
                         "eligible": ok,
                     }
                 )
-                if ok:
-                    eligible.append(row)
+                if ok and result is None:
+                    result = {
+                        "next_hop": row["next_hop"],
+                        "matched_prefix": f"{network}/{length}",
+                        "winning_seq": row["seq"],
+                        "winning_asn": asn,
+                        "roa_status": status,
+                    }
 
             # 3) 该长度有可用候选即定局：SQL 已按 preference、seq 升序返回
-            if eligible:
-                winner = eligible[0]
-                winner_status = next(
-                    e["roa_status"]
-                    for e in evaluated
-                    if e["prefix"] == network and e["seq"] == winner["seq"]
-                )
-                result = {
-                    "next_hop": winner["next_hop"],
-                    "matched_prefix": f"{network}/{length}",
-                    "winning_seq": winner["seq"],
-                    "winning_asn": winner["asn"],
-                    "roa_status": winner_status,
-                }
+            if result is not None:
                 break
 
-        # 硬约束自检：单次查路探测超过预算直接失败，而不是静默放行
+        # 硬约束自检：单次查路探测超过 700 个索引键直接失败，而不是静默放行
         if counter.index_reads > MAX_LOOKUP_PROBES:
             raise RuntimeError(
                 f"查路索引探测 {counter.index_reads} 次，超过上限 {MAX_LOOKUP_PROBES}"

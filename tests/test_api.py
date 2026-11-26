@@ -201,9 +201,10 @@ def test_batch_roa_all_or_nothing_and_counts(client):
             {"id": 2, "prefix": "203.0.113.0/25", "asn": 65002, "max_len": 25},
         ],
     )
-    # 每条：1 次 id 点查（读）+ 2 个索引键写
-    assert ok["index_reads"] == 2
-    assert ok["index_writes"] == 4
+    # 每条：1 次 id 点查（读）+ 1 次覆盖键点查（读）+ 1 次 ASN 汇总点查（读）= 3 读；
+    # roas 两索引写 2 + 覆盖索引点写 1 + ASN 汇总点写 1 = 4 写
+    assert ok["index_reads"] == 6
+    assert ok["index_writes"] == 8
     assert ok["affected"] == 2
 
     # 第二批含冲突编号 2（在第 3 条预检时才撞到）与批内重复 9 → 整批回滚
@@ -236,9 +237,10 @@ def test_revoke_counts_and_missing_id_rollback(client):
         [{"id": 50, "prefix": "203.0.113.0/24", "asn": 65050, "max_len": 24}],
     )
     body = client.post("/roas/revoke", json={"ids": [50]}).json()
-    # 1 次 id 点查 + 2 个索引键写
-    assert body["index_reads"] == 1
-    assert body["index_writes"] == 2
+    # id 点删 RETURNING 1 + 覆盖键点查 1 + ASN 汇总点查 1 = 3 读；
+    # roas 两索引写 2 + 覆盖索引点写 1 + 汇总点写 1 = 4 写
+    assert body["index_reads"] == 3
+    assert body["index_writes"] == 4
 
     r = client.post("/roas/revoke", json={"ids": [50]})
     assert r.status_code == 409
@@ -247,7 +249,7 @@ def test_revoke_counts_and_missing_id_rollback(client):
     #  精确计数在 test_store_counts 中直接校验）
 
 
-def test_lookup_probe_budget_under_2500_with_dense_db(client):
+def test_lookup_probe_budget_under_700_with_dense_db(client):
     """最坏路径：目的 IP 的 33 个祖先长度都有候选、全部被错误 ASN 授权判 invalid。"""
     import ipaddress
 
@@ -262,16 +264,29 @@ def test_lookup_probe_budget_under_2500_with_dense_db(client):
         [{"id": 1000, "prefix": "0.0.0.0/0", "asn": 65999, "max_len": 32}],
     )
     body = client.get(f"/lookup/{ip}").json()
-    # 33 次候选探测 + 每个命中长度 L 的 L+1 次授权祖先键 = 33 + 561 = 594
-    assert body["index_reads"] == 594
-    assert body["index_reads"] < 2500
+    # 33 次候选探测 + 首次命中候选时 33 个祖先键批量覆盖探查（逐键计）
+    # + 候选 ASN 65100 的 1 次汇总点查（未命中也计）= 67
+    assert body["index_reads"] == 67
+    assert body["index_reads"] < 700
     assert body["routed"] is False
     assert len(body["evaluated_prefixes"]) == 33
     assert all(e["roa_status"] == "invalid" for e in body["evaluated_prefixes"])
 
-    # 理论最坏值公式（IPv4 上限）
-    worst = 33 + sum(range(1, 34))
-    assert worst == 594
+    # 查路读数与同网段 ROA 数量无关：再挂 499 条同前缀授权，读数保持 67
+    batch = [
+        {"id": 2000 + i, "prefix": "0.0.0.0/0", "asn": 66000 + i, "max_len": 32}
+        for i in range(499)
+    ]
+    r = client.post("/roas", json={"roas": batch})
+    assert r.status_code == 200
+    body = client.get(f"/lookup/{ip}").json()
+    assert body["index_reads"] == 67
+    assert body["routed"] is False
+    assert all(e["roa_status"] == "invalid" for e in body["evaluated_prefixes"])
+
+    # 理论最坏值（IPv4 上限）：33 候选 + 33 覆盖 + 每长度 4 个候选全不同 ASN
+    worst = 33 + 33 + 33 * 4
+    assert worst == 198 < 700
 
 
 def test_lpm_falls_through_invalid_long_prefix_to_valid_shorter(client):
@@ -296,8 +311,8 @@ def test_default_route_and_as0(client):
     body = client.get("/lookup/1.2.3.4").json()
     assert body["matched_prefix"] == "0.0.0.0/0"
     assert body["next_hop"] == "10.255.255.1"
-    # 32 次候选未命中 + 1 次候选命中 + 1 次 /0 授权祖先键探测 = 34
-    assert body["index_reads"] == 34
+    # 32 次候选未命中 + 1 次候选命中 + 33 个祖先键批量覆盖探查 + 1 次 ASN 汇总点查 = 67
+    assert body["index_reads"] == 67
 
     # AS0 授权只匹配 ASN=0 候选
     add_roas(client, [{"id": 900, "prefix": "0.0.0.0/0", "asn": 0, "max_len": 32}])
@@ -340,3 +355,173 @@ def test_candidate_lifecycle_counts(client):
     # 存在性点查 + 前缀计数 + 插入前再点查 = 3 次读；2 个索引键写
     assert body["index_reads"] == 3
     assert body["index_writes"] == 2
+
+
+def test_revoke_wider_max_len_roa_narrows_summary_precisely(client):
+    """同区间两条授权 max_len 不同：撤掉较宽的一条后，剩余窄授权不能过度放行。"""
+    add_candidate(client, "10.0.0.0/17", 1, 65700, "10.9.9.1", 10)
+    add_roas(
+        client,
+        [
+            {"id": 800, "prefix": "10.0.0.0/8", "asn": 65700, "max_len": 16},
+            {"id": 801, "prefix": "10.0.0.0/8", "asn": 65700, "max_len": 24},
+        ],
+    )
+    # 较宽授权 801 存在时 /17 候选 valid
+    body = client.get("/lookup/10.0.0.9").json()
+    assert body["roa_status"] == "valid"
+
+    client.post("/roas/revoke", json={"ids": [801]})
+    body = client.get("/lookup/10.0.0.9").json()
+    # 只剩 max_len=16 的 800：/17 超限 → invalid，汇总被精确收窄而非并集放行
+    assert body["routed"] is False
+    assert body["evaluated_prefixes"][0]["roa_status"] == "invalid"
+
+
+def test_asn_summary_cap_16_whole_batch_rolls_back(client):
+    """同一 ASN 汇总满 16 项后第 17 条拒绝，整批回滚、状态照旧。"""
+    first_batch = [
+        {"id": i, "prefix": f"10.{i * 16}.0.0/20", "asn": 65400, "max_len": 24}
+        for i in range(16)
+    ]
+    assert add_roas(client, first_batch)["affected"] == 16
+
+    # 第 17 个不同区间 → 409，整批（含同批前面那条合法授权）不生效
+    r = client.post(
+        "/roas",
+        json={
+            "roas": [
+                {"id": 900, "prefix": "172.16.0.0/16", "asn": 65401, "max_len": 24},
+                {"id": 901, "prefix": "192.0.2.0/24", "asn": 65400, "max_len": 24},
+            ]
+        },
+    )
+    assert r.status_code == 409
+    assert "16 项上限" in r.json()["detail"]
+    ids = {x["id"] for x in client.get("/roas").json()["items"]}
+    assert ids == set(range(16))
+
+    # 同一 ASN 重复区间（同前缀）不新增汇总项，仍可写入
+    ok = add_roas(
+        client,
+        [{"id": 500, "prefix": "10.0.0.0/20", "asn": 65400, "max_len": 24}],
+    )
+    assert ok["affected"] == 1
+
+
+def test_revoke_last_covering_roa_invalid_then_no_roa(client):
+    """撤掉最后一条匹配授权：仍有错误覆盖 → invalid；覆盖也撤光 → no_roa 参选。"""
+    add_candidate(client, "198.20.4.0/24", 1, 64810, "10.4.4.1", 10)
+    add_roas(
+        client,
+        [
+            {"id": 200, "prefix": "198.20.0.0/16", "asn": 64899, "max_len": 24},
+            {"id": 201, "prefix": "198.20.4.0/22", "asn": 64810, "max_len": 24},
+        ],
+    )
+    # 撤匹配项 201：错误 ASN 的 200 仍覆盖 → invalid、无路由
+    client.post("/roas/revoke", json={"ids": [201]})
+    body = client.get("/lookup/198.20.4.4").json()
+    assert body["routed"] is False
+    assert body["evaluated_prefixes"][0]["roa_status"] == "invalid"
+
+    # 再撤 200：无任何覆盖 → no_roa，候选恢复参选
+    client.post("/roas/revoke", json={"ids": [200]})
+    body = client.get("/lookup/198.20.4.4").json()
+    assert body["routed"] is True
+    assert body["roa_status"] == "no_roa"
+
+
+def test_revoke_batch_failure_keeps_original_state(client):
+    """撤销批次含不存在编号 → 整批回滚，已删项恢复、查路结果照旧。"""
+    add_candidate(client, "198.21.4.0/24", 1, 64820, "10.5.5.1", 10)
+    add_roas(
+        client,
+        [
+            {"id": 300, "prefix": "198.21.0.0/16", "asn": 64820, "max_len": 24},
+            {"id": 301, "prefix": "198.21.4.0/22", "asn": 64820, "max_len": 24},
+        ],
+    )
+    before = client.get("/lookup/198.21.4.4").json()
+    assert before["roa_status"] == "valid"
+
+    r = client.post("/roas/revoke", json={"ids": [300, 777]})
+    assert r.status_code == 409
+    ids = {x["id"] for x in client.get("/roas").json()["items"]}
+    assert ids == {300, 301}
+    after = client.get("/lookup/198.21.4.4").json()
+    assert after["roa_status"] == "valid"
+    assert after["next_hop"] == before["next_hop"]
+
+
+def test_restart_keeps_candidates_roas_and_derived_state(client, tmp_path, monkeypatch):
+    """重启（新连接重新 init_db）后候选、授权与派生表全部保留，查路口径不变。"""
+    add_candidate(client, "198.22.4.0/24", 1, 64830, "10.6.6.1", 10)
+    add_roas(
+        client,
+        [
+            {"id": 400, "prefix": "198.22.0.0/16", "asn": 64899, "max_len": 24},
+            {"id": 401, "prefix": "198.22.4.0/22", "asn": 64830, "max_len": 24},
+        ],
+    )
+    before = client.get("/lookup/198.22.4.4").json()
+    assert before["roa_status"] == "valid"
+
+    # 模拟重启：重新 init_db（同一 SQLite 文件），数据应原样保留
+    from app import store
+
+    store.init_db()
+    assert {x["id"] for x in client.get("/roas").json()["items"]} == {400, 401}
+    assert client.get("/candidates").json()["count"] == 1
+    after = client.get("/lookup/198.22.4.4").json()
+    assert after["roa_status"] == "valid"
+    assert after["next_hop"] == "10.6.6.1"
+    assert after["index_reads"] == before["index_reads"]
+
+    # 重启后增撤仍正常维护派生表
+    client.post("/roas/revoke", json={"ids": [401]})
+    body = client.get("/lookup/198.22.4.4").json()
+    assert body["evaluated_prefixes"][0]["roa_status"] == "invalid"
+
+
+def test_admin_reset_clears_summaries(client):
+    """演练重置：授权、覆盖索引与 ASN 汇总随原数据一并清空。"""
+    add_roas(
+        client,
+        [{"id": 600, "prefix": "10.0.0.0/8", "asn": 65500, "max_len": 16}],
+    )
+    r = client.post("/admin/reset")
+    assert r.status_code == 200
+    assert client.get("/roas").json()["count"] == 0
+    assert client.get("/candidates").json()["count"] == 0
+    # 重置后查路为空库口径：33 次候选探测、无覆盖/汇总探查
+    body = client.get("/lookup/10.1.2.3").json()
+    assert body["index_reads"] == 33
+    assert body["routed"] is False
+
+    from app import store
+
+    with store.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM roa_prefix_index").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM roa_asn_summary").fetchone()[0] == 0
+
+
+def test_lookup_reads_only_candidate_asn_summary(client):
+    """判断 ASN 匹配时只读候选 ASN 的汇总：不同候选 ASN 各一次点查并在查路内复用。"""
+    # 同一前缀 2 个候选，两个不同 ASN；只有一个 ASN 有匹配授权
+    add_candidate(client, "198.23.0.0/24", 1, 65600, "10.7.7.1", 10)
+    add_candidate(client, "198.23.0.0/24", 2, 65601, "10.7.7.2", 20)
+    add_roas(
+        client,
+        [{"id": 700, "prefix": "198.23.0.0/24", "asn": 65600, "max_len": 24}],
+    )
+    body = client.get("/lookup/198.23.0.9").json()
+    # 候选探测：/32../24 共 9 次（/24 命中）；覆盖批量 33 次；
+    # 两个不同候选 ASN 各 1 次汇总点查 = 2 次
+    assert body["index_reads"] == 9 + 33 + 2
+    statuses = {(e["seq"]): e["roa_status"] for e in body["evaluated_prefixes"]}
+    assert statuses[1] == "valid"
+    assert statuses[2] == "invalid"
+    # 优先值更小的有效候选胜出
+    assert body["next_hop"] == "10.7.7.1"
+
